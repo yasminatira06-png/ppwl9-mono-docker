@@ -1,0 +1,28 @@
+name: monorepo
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: apps/backend/Dockerfile
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+    environment:
+      FRONTEND_URL: http://localhost:5173
+      DATABASE_URL: file:./dev.db
+      GOOGLE_REDIRECT_URI: http://localhost:3000/auth/callback
+      API_KEY: secret123
+
+  frontend:
+    build:
+      context: .
+      dockerfile: apps/frontend/Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  db_data:

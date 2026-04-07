@@ -7,13 +7,37 @@ import { createOAuthClient, getAuthUrl } from "./auth";
 import { getCourses, getCourseWorks, getSubmissions } from "./classroom";
 import type { ApiResponse, HealthCheck, User } from "shared";
 
-// Simple in-memory token store (ganti dengan database/session untuk production)
+// Simple in-memory token store
 const tokenStore = new Map<string, { access_token: string; refresh_token?: string }>();
 
 const app = new Elysia()
-  .use(cors({ origin: ["http://localhost:5173", "http://localhost:5174"], credentials: true }))
   .use(swagger())
   .use(cookie())
+  .use(
+    cors({
+      origin: process.env.FRONTEND_URL || "http://localhost:5173",
+      credentials: true,
+      allowedHeaders: ["Content-Type", "Authorization"]
+    })
+  )
+
+  // API KEY PROTECTION untuk /users
+  .onRequest(({ request, set }) => {
+    const url = new URL(request.url);
+
+    if (url.pathname.startsWith("/users")) {
+      const origin = request.headers.get("origin");
+      const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:5173";
+      const key = url.searchParams.get("key");
+
+      if (origin === frontendUrl) return;
+
+      if (key !== process.env.API_KEY) {
+        set.status = 401;
+        return { message: "Unauthorized: Access denied without valid API Key" };
+      }
+    }
+  })
 
   // Health check
   .get("/", (): ApiResponse<HealthCheck> => ({
@@ -21,26 +45,25 @@ const app = new Elysia()
     message: "server running",
   }))
 
-  // Users (dari Phase 2)
+  // Users
   .get("/users", async () => {
     const users = await prisma.user.findMany();
-    const response: ApiResponse<User[]> = {
+    return {
       data: users,
       message: "User list retrieved",
     };
-    return response;
   })
 
-  // --- AUTH ROUTES ---
+  // ================= AUTH =================
 
-  // Redirect mahasiswa ke halaman login Google
+  // Login Google
   .get("/auth/login", ({ redirect }) => {
     const oauth2Client = createOAuthClient();
     const url = getAuthUrl(oauth2Client);
     return redirect(url);
   })
 
-  // Google callback setelah login
+  // Callback Google
   .get("/auth/callback", async ({ query, set, cookie: { session }, redirect }) => {
     const { code } = query as { code: string };
 
@@ -52,46 +75,52 @@ const app = new Elysia()
     const oauth2Client = createOAuthClient();
     const { tokens } = await oauth2Client.getToken(code);
 
-    // Simpan token dengan session ID sederhana
     const sessionId = crypto.randomUUID();
+
     tokenStore.set(sessionId, {
       access_token: tokens.access_token!,
       refresh_token: tokens.refresh_token ?? undefined,
     });
+
     if (!session) return;
 
-    // Set cookie session
     session.value = sessionId;
-    session.maxAge = 60 * 60 * 24; // 1 hari
+    session.maxAge = 60 * 60 * 24;
+    session.path = "/";
+    session.httpOnly = true;
+    session.secure = true;
+    session.sameSite = "none";
 
-    // Redirect ke frontend
-    return redirect("http://localhost:5173/classroom");
+    return redirect(`${process.env.FRONTEND_URL || "http://localhost:5173"}/classroom`);
   })
 
-  // Cek status login
+  // Cek login
   .get("/auth/me", ({ cookie: { session } }) => {
     const sessionId = session?.value as string;
+
     if (!sessionId || !tokenStore.has(sessionId)) {
       return { loggedIn: false };
     }
+
     return { loggedIn: true, sessionId };
   })
 
   // Logout
   .post("/auth/logout", ({ cookie: { session } }) => {
-    if(!session) return { success: false };
+    if (!session) return { success: false };
 
-    const sessionId = session?.value as string;
+    const sessionId = session.value as string;
+
     if (sessionId) {
       tokenStore.delete(sessionId);
       session.remove();
     }
+
     return { success: true };
   })
 
-  // --- CLASSROOM ROUTES ---
+  // ================= CLASSROOM =================
 
-  // Ambil daftar courses mahasiswa
   .get("/classroom/courses", async ({ cookie: { session }, set }) => {
     const sessionId = session?.value as string;
     const tokens = sessionId ? tokenStore.get(sessionId) : null;
@@ -105,7 +134,6 @@ const app = new Elysia()
     return { data: courses, message: "Courses retrieved" };
   })
 
-  // Ambil coursework + submisi untuk satu course
   .get("/classroom/courses/:courseId/submissions", async ({ params, cookie: { session }, set }) => {
     const sessionId = session?.value as string;
     const tokens = sessionId ? tokenStore.get(sessionId) : null;
@@ -122,7 +150,6 @@ const app = new Elysia()
       getSubmissions(tokens.access_token, courseId),
     ]);
 
-    // Gabungkan coursework dengan submisi
     const submissionMap = new Map(submissions.map((s) => [s.courseWorkId, s]));
 
     const result = courseWorks.map((cw) => ({
@@ -131,11 +158,14 @@ const app = new Elysia()
     }));
 
     return { data: result, message: "Course submissions retrieved" };
-  })
+  });
 
-  .listen(3000);
+// ✅ WAJIB: selalu listen (fix Docker production)
+app.listen(3000);
 
-console.log(`🦊 Backend → http://localhost:${app.server?.port}`);
-console.log(`📖 Swagger → http://localhost:${app.server?.port}/swagger`);
+console.log(`🦊 Backend → http://localhost:3000`);
+console.log(`🦊 FRONTEND_URL → ${process.env.FRONTEND_URL}`);
+console.log(`🦊 DATABASE_URL: ${process.env.DATABASE_URL}`);
+console.log(`🦊 GOOGLE_REDIRECT_URI: ${process.env.GOOGLE_REDIRECT_URI}`);
 
-export type App = typeof app;
+export default app;
